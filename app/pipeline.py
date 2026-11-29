@@ -1,4 +1,4 @@
-"""Main pipeline: camera → hand tracking → gestures → mouse control."""
+"""Main pipeline: camera → hand tracking → gestures → computer control."""
 
 import logging
 import time
@@ -7,7 +7,9 @@ import cv2
 
 from .camera import Camera, CameraError
 from .config import AppConfig
+from .control.brightness import BrightnessController
 from .control.mouse import FailsafeTriggered, MouseController
+from .control.volume import VolumeController
 from .detection.finger_state import FingerStateEstimator
 from .detection.gesture_classifier import Gesture, GestureClassifier
 from .detection.geometry import INDEX_TIP, THUMB_TIP, WRIST
@@ -29,6 +31,8 @@ GESTURE_HINTS = (
     "POINT: cursor",
     "PINCH: click/drag",
     "PEACE: scroll",
+    "LEFT fist-drag: volume",
+    "RIGHT fist-drag: brightness",
     "ESC/Q: quit",
 )
 
@@ -45,18 +49,24 @@ class _HandRuntime:
         )
         self.last_result = None
         self.last_stable = Gesture.NONE
+        self.fist_wrist_x = None   # normalized wrist x while dragging a fist
+        self.drag_accum = 0.0      # accumulated percent change between applies
         self.scroll_anchor_y = None  # normalized wrist y while scrolling
 
     def clear_anchors(self):
+        self.fist_wrist_x = None
+        self.drag_accum = 0.0
         self.scroll_anchor_y = None
 
 
 class HandControlApp:
-    """Camera loop with hand tracking, stable gestures and mouse control."""
+    """Ties camera, hand tracking, gesture recognition and control together."""
 
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
         self.mouse = MouseController(cfg.mouse)
+        self.volume = VolumeController(cfg.action.volume)
+        self.brightness = BrightnessController(cfg.action.brightness)
         self._hands = {}
         self._pinch_active = False
         self._fps = 0.0
@@ -140,7 +150,23 @@ class HandControlApp:
         for handedness in [h for h in self._hands if h not in seen]:
             self._hands[handedness].clear_anchors()
 
-        # 2. mouse control — one hand at a time, right hand preferred
+        # 2. fist drag: right hand → brightness, left hand → volume
+        for handedness, (hand, result) in results.items():
+            if result.stable is not Gesture.FIST:
+                continue
+            runtime = self._hands[handedness]
+            wrist_x = float(hand.points[WRIST][0])
+            if runtime.fist_wrist_x is not None:
+                runtime.drag_accum += (wrist_x - runtime.fist_wrist_x) * self.cfg.action.drag_gain
+                if abs(runtime.drag_accum) >= 1.0:
+                    if handedness == "Right":
+                        self.brightness.adjust(runtime.drag_accum)
+                    else:
+                        self.volume.adjust(runtime.drag_accum)
+                    runtime.drag_accum = 0.0
+            runtime.fist_wrist_x = wrist_x
+
+        # 3. mouse control — one hand at a time, right hand preferred
         mouse_entry = self._pick_mouse_hand(results)
         if mouse_entry is None:
             if self._pinch_active or self.mouse.button_down:
@@ -149,7 +175,7 @@ class HandControlApp:
         else:
             self._drive_mouse(mouse_entry[0], mouse_entry[1], frame_h, timestamp)
 
-        # 3. HUD
+        # 4. HUD
         if self.cfg.show_hud:
             self._draw_hud(frame, results)
 
@@ -192,6 +218,9 @@ class HandControlApp:
 
     # -- HUD --------------------------------------------------------------------
     def _draw_hud(self, frame, results):
+        if not self.brightness.available and self.brightness.percent < 100:
+            hud.draw_dimming_overlay(frame, self.brightness.overlay_alpha())
+
         lines = []
         for handedness in ("Right", "Left"):
             entry = results.get(handedness)
@@ -202,9 +231,19 @@ class HandControlApp:
                 lines.append((f"{handedness} hand: -", (120, 120, 120)))
         lines.append((f"FPS: {self._fps:5.1f}", (200, 200, 200)))
         hud.draw_status_panel(frame, lines)
-        hud.draw_help_footer(frame, GESTURE_HINTS)
 
         h, w = frame.shape[:2]
+        vol = self.volume.get_percent()
+        hud.draw_bar(
+            frame, (12, h - 140), 220, "Volume", vol if vol is not None else 0,
+            (90, 170, 255), vol is None,
+        )
+        hud.draw_bar(
+            frame, (12, h - 90), 220, "Brightness", self.brightness.percent,
+            (90, 255, 140), False,
+        )
+        hud.draw_help_footer(frame, GESTURE_HINTS)
+
         for hand, result in results.values():
             wrist = hand.points[WRIST]
             hud.draw_gesture_label(
