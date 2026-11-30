@@ -1,0 +1,35 @@
+# CI workflow for the logic tests.
+#
+# NOTE: this file is stored under docs/ because the current GitHub App
+# integration lacks the "workflows" permission to write directly into
+# .github/workflows/. To enable CI, copy this file to:
+#
+#     .github/workflows/tests.yml
+#
+# (commit message suggestion: "ci: run logic tests on push/PR")
+
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  logic-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run logic tests (no camera / no display needed)
+        run: python -m tests.test_logic
