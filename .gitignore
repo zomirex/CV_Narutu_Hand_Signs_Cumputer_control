@@ -13,3 +13,6 @@ env/
 # OS / misc
 .DS_Store
 *.log
+
+# User profiles (Settings mode)
+profiles/
