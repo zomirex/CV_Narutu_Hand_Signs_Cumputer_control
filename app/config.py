@@ -84,7 +84,7 @@ class AppConfig:
     action: ActionConfig = field(default_factory=ActionConfig)
     settings: SettingsConfig = field(default_factory=SettingsConfig)
     profile_name: str | None = None    # explicit --profile NAME
-    auto_profile: bool = False         # load profiles/<default>.json at startup
+    auto_profile: bool = True          # auto-load profiles/<default>.json at startup
     start_in_settings: bool = False    # --calibrate: open Settings at launch
     show_hud: bool = True
     window_name: str = "Naruto Hand Signs — Computer Control"

@@ -200,6 +200,75 @@ def test_finger_state_hysteresis_band():
 
 
 # ----------------------------------------------------------------------
+# user normalization (per-finger thresholds from a profile)
+# ----------------------------------------------------------------------
+def test_finger_state_per_finger_override():
+    """A per-finger pair beats the global pair — only for that finger."""
+    # index angle ~145 deg: inside the global band (120..150) but above
+    # the per-finger on-threshold 140 -> must read as extended.
+    est = FingerStateEstimator(per_finger={"index": (140.0, 110.0)})
+    assert est.update(make_hand(bend_overrides={"index": 35}))["index"] is True
+    # the same angle keeps the global band behaviour for the other fingers:
+    # middle/ring/pinky are folded (~50 deg) and stay folded either way.
+    assert est.update(make_hand(bend_overrides={"index": 35}))["middle"] is False
+
+    # and the band itself still applies for the overridden finger:
+    # ~135 deg is between 110 and 140 -> previous state (True) is kept.
+    assert est.update(make_hand(bend_overrides={"index": 45}))["index"] is True
+
+    # without the override the very same 145 deg stays folded (hysteresis)
+    est2 = FingerStateEstimator()
+    assert est2.update(make_hand(bend_overrides={"index": 35}))["index"] is False
+
+
+def test_finger_state_rejects_bad_per_finger():
+    try:
+        FingerStateEstimator(per_finger={"index": (110.0, 140.0)})
+    except ValueError:
+        return
+    raise AssertionError("per-finger off >= on must raise ValueError")
+
+
+def test_normalized_stiff_hand_open_palm():
+    """A thumb that only opens to ~135 deg fails the default threshold but
+    is detected once its own recorded (normalized) threshold is applied."""
+    stiff = make_hand({"index": True, "middle": True, "ring": True, "pinky": True},
+                      bend_overrides={"thumb": 45.0})   # thumb angle ~135 deg
+    assert classify_n(GestureClassifier(), stiff, 3).stable is Gesture.NONE
+
+    profile = UserProfile()
+    for name in FINGERS:
+        profile.fingers[name].set_thresholds(150.0, 120.0)
+    profile.fingers["thumb"].set_thresholds(125.0, 105.0)  # recorded for this user
+    est = FingerStateEstimator(150.0, 120.0, per_finger=profile.finger_thresholds())
+    classifier = GestureClassifier()
+    result = None
+    for _ in range(3):
+        result = classifier.classify(stiff, est.update(stiff))
+    assert result.stable is Gesture.OPEN_PALM
+
+
+def test_pipeline_auto_loads_default_profile():
+    """profiles/default.json (saved via Settings) applies at startup."""
+    from app.pipeline import HandControlApp
+
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = UserProfile(name="default")
+        profile.set_manual(on=140.0, off=110.0, pinch_on=0.30, pinch_off=0.55)
+        profile.save(tmp)                       # -> tmp/default.json
+
+        cfg = AppConfig()
+        cfg.settings.profiles_dir = tmp
+        cfg.auto_profile = True
+        app = HandControlApp(cfg)
+        assert app._profile_loaded is True
+        assert abs(app._on - 140.0) < TOL and abs(app._off - 110.0) < TOL
+        # the per-finger thresholds actually reach the estimator
+        runtime = app._runtime("Right")
+        assert runtime.fingers._per.get("index") == (140.0, 110.0)
+
+
+# ----------------------------------------------------------------------
 # gesture classifier
 # ----------------------------------------------------------------------
 def test_classifier_open_palm_and_fist():
