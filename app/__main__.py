@@ -19,6 +19,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-volume", action="store_true", help="disable volume control")
     parser.add_argument("--no-brightness", action="store_true", help="disable brightness control")
     parser.add_argument("--no-mirror", action="store_true", help="disable the mirrored (selfie) view")
+    parser.add_argument("--profile", metavar="NAME",
+                        help="load a saved user profile at startup (Settings mode → Save)")
+    parser.add_argument("--calibrate", action="store_true",
+                        help="open Settings at launch and start the gesture calibration wizard")
     return parser
 
 
@@ -35,6 +39,8 @@ def main(argv=None) -> int:
     cfg.mouse.enabled = not args.no_mouse
     cfg.action.volume = not args.no_volume
     cfg.action.brightness = not args.no_brightness
+    cfg.profile_name = args.profile
+    cfg.start_in_settings = args.calibrate
     return HandControlApp(cfg).run()
 
 
