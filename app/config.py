@@ -4,6 +4,8 @@ Every tunable of the app lives here as a plain dataclass, so behaviour can be
 adjusted from one place (or overridden from the CLI in ``app.__main__``).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 
 
@@ -59,11 +61,30 @@ class ActionConfig:
 
 
 @dataclass
+class SettingsConfig:
+    """Settings mode (press ``S`` in the app window)."""
+
+    profiles_dir: str = "profiles"          # where user profiles are stored
+    default_profile: str = "default"         # auto-loaded at startup when present
+    hold_seconds: float = 3.0               # how long each pose must be held
+    min_samples: int = 15                   # frames needed before a recording ends
+    countdown_seconds: int = 3              # get-ready countdown between poses
+    result_display_seconds: float = 5.0     # how long the result panel is shown
+    trim: float = 0.10                      # outlier fraction dropped per side
+    margin_deg: float = 10.0                # safety margin when deriving thresholds
+    pinch_margin: float = 0.06              # safety margin for pinch thresholds
+
+
+@dataclass
 class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     gesture: GestureConfig = field(default_factory=GestureConfig)
     mouse: MouseConfig = field(default_factory=MouseConfig)
     action: ActionConfig = field(default_factory=ActionConfig)
+    settings: SettingsConfig = field(default_factory=SettingsConfig)
+    profile_name: str | None = None    # explicit --profile NAME
+    auto_profile: bool = False         # load profiles/<default>.json at startup
+    start_in_settings: bool = False    # --calibrate: open Settings at launch
     show_hud: bool = True
     window_name: str = "Naruto Hand Signs — Computer Control"
