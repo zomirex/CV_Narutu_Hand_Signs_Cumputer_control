@@ -12,6 +12,8 @@ Everything hand-related is tested on synthetic landmark sets built by
 import math
 import os
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -35,8 +37,16 @@ from app.detection.geometry import (
     joint_angle,
     pinch_ratio,
 )
-from app.detection.gesture_classifier import Gesture, GestureClassifier
+from app.detection.gesture_classifier import Gesture, GestureClassifier, GestureResult
 from app.detection.one_euro import OneEuroFilter
+from app.settings.commands import build_registry
+from app.settings.mode import SettingsSession
+from app.settings.profile import CustomGesture, UserProfile
+from app.settings.recorder import (
+    CalibrationRecorder,
+    derive_finger_thresholds,
+    derive_pinch_thresholds,
+)
 
 TOL = 1e-6
 
@@ -344,6 +354,240 @@ def test_hand_control_app_constructs_without_any_hardware():
     app = HandControlApp(AppConfig())
     assert app._pick_mouse_hand({}) is None
     assert app.mouse.available is False  # headless CI machine
+
+
+# ----------------------------------------------------------------------
+# settings — calibration recorder
+# ----------------------------------------------------------------------
+def test_recorder_min_max_with_trim():
+    """Outlier frames are trimmed before min/max."""
+    recorder = CalibrationRecorder(hold_seconds=1.0, min_samples=5, trim=0.10)
+    recorder.start(now=0.0)
+
+    def open_hand(index_bend=0.0):
+        return make_hand({"index": True, "middle": True, "ring": True, "pinky": True},
+                         bend_overrides={"thumb": 130.0, "index": index_bend})
+
+    # 30 normal frames, index bend oscillating 0..5 degrees
+    for i in range(30):
+        recorder.feed(open_hand(index_bend=float(i % 6)), now=0.01 * i)
+    # two glitch frames (index fully folded — a detection error)
+    glitch = make_hand(bend_overrides={"thumb": 130.0})
+    recorder.feed(glitch, now=0.40)
+    recorder.feed(glitch, now=0.41)
+
+    stats = recorder.result()
+    angles = [extension_angles(open_hand(index_bend=b))["index"] for b in range(6)]
+    glitch_angle = extension_angles(glitch)["index"]
+    assert stats["fingers"]["index"]["min"] > glitch_angle + 20.0, stats
+    assert min(angles) - TOL <= stats["fingers"]["index"]["min"] <= max(angles) + TOL
+    assert stats["fingers"]["index"]["max"] <= 180.0 + TOL
+    assert 0.0 <= stats["pinch"]["min"] <= stats["pinch"]["max"] <= 3.0
+
+
+def test_recorder_hold_duration():
+    """A recording only finishes after hold_seconds AND enough samples."""
+    recorder = CalibrationRecorder(hold_seconds=2.0, min_samples=5)
+    recorder.start(now=0.0)
+    pts = make_hand({name: True for name in FINGERS})
+    for i in range(4):  # not enough samples yet
+        recorder.feed(pts, now=0.10 * i)
+    assert recorder.finished(now=1.0) is False   # too few samples
+    recorder.feed(pts, now=0.50)                  # 5th sample
+    assert recorder.finished(now=1.5) is False    # time not up
+    assert recorder.finished(now=2.0) is True
+    assert abs(recorder.progress(now=2.0) - 1.0) < TOL
+
+
+def test_derive_finger_thresholds():
+    # clean case: on just below the extended minimum, off just above the fold
+    on, off = derive_finger_thresholds({"min": 165.0, "max": 178.0},
+                                        {"min": 60.0, "max": 100.0})
+    assert abs(on - 155.0) < TOL, on
+    assert abs(off - 110.0) < TOL, off
+    assert off < on
+
+    # stiff hand: margins overlap -> retry without margins
+    on, off = derive_finger_thresholds({"min": 135.0, "max": 150.0},
+                                        {"min": 80.0, "max": 125.0})
+    assert abs(on - 135.0) < TOL, on
+    assert abs(off - 125.0) < TOL, off
+
+    # truly ambiguous finger -> left uncalibrated
+    on, off = derive_finger_thresholds({"min": 110.0, "max": 120.0},
+                                        {"min": 95.0, "max": 115.0})
+    assert on is None and off is None
+
+
+def test_derive_pinch_thresholds():
+    on, off = derive_pinch_thresholds({"min": 0.15, "max": 0.25},
+                                       {"min": 0.60, "max": 0.95})
+    assert abs(on - 0.31) < TOL, on
+    assert abs(off - 0.54) < TOL, off
+    assert 0.0 < on < off
+    # overlapping ranges -> uncalibrated
+    on, off = derive_pinch_thresholds({"min": 0.30, "max": 0.55},
+                                       {"min": 0.40, "max": 0.90})
+    assert on is None and off is None
+
+
+# ----------------------------------------------------------------------
+# settings — user profiles
+# ----------------------------------------------------------------------
+def test_profile_save_load_roundtrip():
+    profile = UserProfile(name="tester")
+    profile.set_finger_extended("index", 160.0, 180.0)
+    profile.set_finger_closed("index", 70.0, 100.0)
+    profile.fingers["index"].set_thresholds(150.0, 110.0)
+    profile.set_pinch_closed(0.15, 0.25)
+    profile.set_pinch_open(0.60, 0.95)
+    profile.pinch.set_thresholds(0.31, 0.54)
+    gesture = CustomGesture(name="call_me",
+                             fingers={"thumb": False, "index": True, "middle": True,
+                                      "ring": False, "pinky": False},
+                             command="volume_up")
+    profile.add_custom(gesture)
+    profile.bind_builtin_command("Open Palm", "media_playpause")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = profile.save(tmp)
+        assert os.path.isfile(path)
+        assert UserProfile.list_profiles(tmp) == ["tester"]
+        loaded = UserProfile.load("tester", tmp)
+        assert loaded is not None
+        assert loaded.as_dict() == profile.as_dict()
+    assert UserProfile.load("missing", tmp) is None
+    assert UserProfile.list_profiles("/nonexistent-dir") == []
+
+
+def test_profile_manual_set_and_thresholds():
+    profile = UserProfile()
+    profile.set_manual(on=140.0, off=110.0, pinch_on=0.30, pinch_off=0.55)
+    th = profile.finger_thresholds()
+    assert len(th) == 5 and all(pair == (140.0, 110.0) for pair in th.values())
+    assert profile.pinch_thresholds(0.32, 0.50) == (0.30, 0.55)
+    assert abs(profile.global_thresholds(150.0, 120.0)[0] - 140.0) < TOL
+    try:
+        profile.set_manual(on=100.0, off=120.0, pinch_on=0.3, pinch_off=0.5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("off >= on must raise ValueError")
+
+
+# ----------------------------------------------------------------------
+# settings — custom gestures in the classifier
+# ----------------------------------------------------------------------
+def test_classifier_custom_gesture():
+    thumbs_up = CustomGesture(
+        name="thumbs_up",
+        fingers={"thumb": True, "index": False, "middle": False,
+                 "ring": False, "pinky": False},
+    )
+    classifier = GestureClassifier(custom_patterns=[thumbs_up])
+    hand = make_hand({"thumb": True})
+    result = classify_n(classifier, hand, 3)
+    assert result.stable is Gesture.CUSTOM, result
+    assert result.custom == "thumbs_up"
+
+    # built-ins are never shadowed by customs
+    classifier2 = GestureClassifier(custom_patterns=[
+        CustomGesture(name="fake_open", fingers={n: True for n in FINGERS})
+    ])
+    assert classify_n(classifier2, make_hand({n: True for n in FINGERS}), 3).stable \
+        is Gesture.OPEN_PALM
+
+
+def test_classifier_custom_angle_window():
+    """Same finger pattern but a window that excludes the live angle."""
+    windowed = CustomGesture(
+        name="thumbs_low",
+        fingers={"thumb": True, "index": False, "middle": False,
+                 "ring": False, "pinky": False},
+        angle_windows={"thumb": [100.0, 120.0]},
+    )
+    classifier = GestureClassifier(custom_patterns=[windowed])
+    hand = make_hand({"thumb": True})  # thumb angle ~180 -> outside the window
+    assert classify_n(classifier, hand, 3).stable is Gesture.NONE
+
+
+def test_classifier_custom_debounce():
+    """Two custom gestures must be debounced by name, not just by label."""
+    pattern = {"thumb": True, "index": False, "middle": False,
+               "ring": False, "pinky": False}
+    a = CustomGesture(name="alpha", fingers=dict(pattern))
+    b = CustomGesture(name="beta", fingers=dict(pattern))
+    classifier = GestureClassifier(stable_frames=3, custom_patterns=[a])
+    hand = make_hand({"thumb": True})
+    est = FingerStateEstimator()
+    for _ in range(3):
+        result = classifier.classify(hand, est.update(hand))
+    assert result.stable is Gesture.CUSTOM and result.custom == "alpha"
+    classifier.set_custom_patterns([b])  # same pattern, different name
+    result = classifier.classify(hand, est.update(hand))
+    assert result.stable is Gesture.CUSTOM and result.custom == "alpha"  # still debounced
+
+
+# ----------------------------------------------------------------------
+# settings — command registry (headless-safe)
+# ----------------------------------------------------------------------
+def test_command_registry_guarded():
+    registry = build_registry(
+        MouseController(MouseConfig(enabled=False)),
+        VolumeController(enabled=False),
+        BrightnessController(enabled=False),
+    )
+    names = registry.names()
+    assert len(names) == len(set(names)), "command names must be unique"
+    for expected in ("volume_up", "volume_down", "volume_mute",
+                     "brightness_up", "brightness_down",
+                     "media_playpause", "key_enter", "mouse_left_click",
+                     "scroll_up", "screenshot"):
+        assert expected in names, expected
+    assert registry.execute("no_such_command") is False
+    for name in names:  # headless machine — none of them may raise
+        registry.execute(name)
+
+
+# ----------------------------------------------------------------------
+# settings — session + pipeline integration
+# ----------------------------------------------------------------------
+def test_settings_session_smoke():
+    profile = UserProfile()
+    registry = build_registry(None, None, None)
+    session = SettingsSession(profile, AppConfig().settings, registry)
+    assert session.active is False
+    session.enter()
+    assert session.active is True
+
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    actions = session.on_frame(frame, None, time.monotonic())
+    assert isinstance(actions, list)
+
+    session.handle_key(ord("1"))          # start the general calibration
+    now = time.monotonic()
+    session._prep_until = now              # force the countdown to be over
+    session.on_frame(frame, None, now)     # recording begins (no hand shown)
+    assert session._state == "rec"
+    session.exit()
+    assert session.active is False
+
+
+def test_pipeline_dispatches_bound_commands():
+    from app.pipeline import HandControlApp
+
+    app = HandControlApp(AppConfig())
+    app.profile.bind_builtin_command("Open Palm", "volume_up")
+    app._dispatch_command("Right", GestureResult(Gesture.OPEN_PALM, Gesture.OPEN_PALM, False))
+    # fist has no binding — must be a silent no-op
+    app._dispatch_command("Left", GestureResult(Gesture.FIST, Gesture.FIST, False))
+    # custom gesture with a command (also proves the app stores custom gestures)
+    app.profile.add_custom(CustomGesture(
+        name="salute", fingers={n: False for n in FINGERS}, command="key_enter"))
+    app._dispatch_command("Right", GestureResult(Gesture.CUSTOM, Gesture.CUSTOM,
+                                                 False, custom="salute"))
+    app._dispatch_command("Left", GestureResult(Gesture.CUSTOM, Gesture.CUSTOM,
+                                                False, custom="salute"))
 
 
 if __name__ == "__main__":
