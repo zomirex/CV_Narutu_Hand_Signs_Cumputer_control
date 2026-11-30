@@ -48,8 +48,8 @@ class _HandRuntime:
     """Per-hand state carried between frames (hysteresis, debounce, anchors)."""
 
     def __init__(self, on_deg, off_deg, pinch_on, pinch_off, stable_frames,
-                 custom_patterns):
-        self.fingers = FingerStateEstimator(on_deg, off_deg)
+                 custom_patterns, per_finger=None):
+        self.fingers = FingerStateEstimator(on_deg, off_deg, per_finger=per_finger)
         self.classifier = GestureClassifier(stable_frames, pinch_on, pinch_off)
         self.classifier.set_custom_patterns(custom_patterns)
         self.last_result = None
@@ -86,6 +86,13 @@ class HandControlApp:
                 self.profile.replace_from(loaded)
                 self._profile_loaded = True
                 logger.info("Loaded profile '%s'.", cfg.profile_name)
+        elif cfg.auto_profile:
+            loaded = UserProfile.load(cfg.settings.default_profile, cfg.settings.profiles_dir)
+            if loaded is not None:
+                self.profile.replace_from(loaded)
+                self._profile_loaded = True
+                logger.info("Auto-loaded default profile '%s' (delete or use "
+                            "--no-profile to disable).", cfg.settings.default_profile)
 
         self.registry = build_registry(self.mouse, self.volume, self.brightness)
         self.settings = SettingsSession(
@@ -112,6 +119,9 @@ class HandControlApp:
         self._pinch_on, self._pinch_off = self.profile.pinch_thresholds(
             g.pinch_on, g.pinch_off
         )
+        # per-user normalization: fingers with their own recorded thresholds
+        # override the global pair — exactly the per-finger calibration data
+        self._per_finger = self.profile.finger_thresholds()
         self._hands.clear()
 
     def _runtime(self, handedness):
@@ -119,6 +129,7 @@ class HandControlApp:
             self._hands[handedness] = _HandRuntime(
                 self._on, self._off, self._pinch_on, self._pinch_off,
                 self.cfg.gesture.stable_frames, self.profile.custom_gestures,
+                per_finger=self._per_finger,
             )
         return self._hands[handedness]
 
