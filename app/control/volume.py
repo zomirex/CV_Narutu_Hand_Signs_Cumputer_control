@@ -24,6 +24,7 @@ except Exception:  # ImportError on non-Windows platforms
 class VolumeController:
     def __init__(self, enabled: bool = True):
         self.available = False
+        self.enabled = enabled          # runtime toggle (web dashboard)
         self._volume = None
         if not enabled:
             logger.info("Volume control disabled by config.")
@@ -51,7 +52,7 @@ class VolumeController:
             return None
 
     def set_percent(self, value: int) -> Optional[int]:
-        if not self.available:
+        if not self.available or not self.enabled:
             return None
         value = int(min(max(round(value), 0), 100))
         try:
@@ -62,6 +63,8 @@ class VolumeController:
 
     def adjust(self, delta_percent: float) -> Optional[int]:
         """Change volume by ``delta_percent`` points; returns the new value."""
+        if not self.enabled:
+            return None
         current = self.get_percent()
         if current is None:
             return None

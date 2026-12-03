@@ -1,11 +1,22 @@
-"""Main pipeline: camera → hand tracking → gestures → computer control."""
+"""Main pipeline: camera → hand tracking → gestures → computer control.
+
+The app runs as a *background service*: a worker thread owns the camera and
+the whole detection stack, while a web dashboard (``app.web``) streams the
+annotated frames (MJPEG), broadcasts live state over WebSocket and drives
+settings/calibration/profiles through REST calls that are queued back into
+the worker thread.
+"""
 
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
+from concurrent.futures import Future
 
 import cv2
+import numpy as np
 
 from .camera import Camera, CameraError
 from .config import AppConfig
@@ -32,16 +43,19 @@ GESTURE_COLORS = {
     Gesture.OPEN_PALM: (210, 130, 60),
     Gesture.CUSTOM: (255, 120, 200),
 }
+# hex twins of GESTURE_COLORS for the web dashboard
+GESTURE_HEX = {
+    "NONE": "#9a9ab0",
+    "FIST": "#ff8c3b",
+    "POINT": "#3ddc84",
+    "PEACE": "#3ddc84",
+    "PINCH": "#7c6cff",
+    "OPEN_PALM": "#ffb03b",
+    "CUSTOM": "#ff5ec4",
+}
 MOUSE_GESTURES = (Gesture.POINT, Gesture.PINCH, Gesture.PEACE)
-GESTURE_HINTS = (
-    "POINT: cursor",
-    "PINCH: click/drag",
-    "PEACE: scroll",
-    "LEFT fist-drag: volume",
-    "RIGHT fist-drag: brightness",
-    "S: settings",
-    "ESC/Q: quit",
-)
+
+JPEG_QUALITY = 82
 
 
 class _HandRuntime:
@@ -66,7 +80,12 @@ class _HandRuntime:
 
 
 class HandControlApp:
-    """Ties camera, hand tracking, gesture recognition and control together."""
+    """Ties camera, hand tracking, gesture recognition and control together.
+
+    ``start()`` spawns the worker thread; ``stop()`` ends it. All state that
+    the detection loop touches is owned by that thread — REST/WS handlers
+    enqueue callables with :meth:`submit` instead of mutating directly.
+    """
 
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
@@ -102,6 +121,7 @@ class HandControlApp:
             default_pinch_on=cfg.gesture.pinch_on,
             default_pinch_off=cfg.gesture.pinch_off,
         )
+        self.settings.menu_visible = False       # the dashboard renders the menu
         self._hands = {}
         self._pinch_active = False
         self._fps = 0.0
@@ -109,7 +129,21 @@ class HandControlApp:
         if cfg.start_in_settings:
             self.settings.enter(start_calibration=True)
 
-    # -- helpers ---------------------------------------------------------
+        # -- service state ---------------------------------------------------
+        self._thread: threading.Thread | None = None
+        self._stop_evt = threading.Event()
+        self._running = False
+        self._jpeg: bytes | None = None
+        self._jpeg_lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
+        self._last_error: str | None = None
+        self._task_q: "queue.Queue[tuple]" = queue.Queue()
+        self._placeholder_jpeg: bytes | None = None
+        self._last_labels = {"Right": None, "Left": None}
+
+    # ------------------------------------------------------------------
+    # helpers (detection thresholds)
+    # ------------------------------------------------------------------
     def _apply_profile(self):
         """(Re)compute detection thresholds from the profile and reset hands."""
         g = self.cfg.gesture
@@ -140,33 +174,126 @@ class HandControlApp:
                 return hand
         return hands[0] if hands else None
 
-    # -- main loop -------------------------------------------------------
-    def run(self) -> int:
-        """Run until quit; returns a process exit code."""
+    # ------------------------------------------------------------------
+    # service lifecycle
+    # ------------------------------------------------------------------
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def start(self) -> bool:
+        """Start the camera worker thread. Returns True if it is running."""
+        if self._running:
+            return True
+        self._stop_evt.clear()
+        self._last_error = None
+        self._thread = threading.Thread(
+            target=self._service_main, name="hand-control", daemon=True
+        )
+        self._thread.start()
+        # give the worker a moment to open the camera so the UI gets a
+        # meaningful running/error state right away
+        for _ in range(40):
+            if self._running or self._last_error:
+                break
+            time.sleep(0.05)
+        return self._running
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        self._running = False
+
+    def restart(self) -> bool:
+        self.stop()
+        return self.start()
+
+    def submit(self, fn, timeout: float = 3.0):
+        """Run ``fn`` on the worker thread (or inline when it is idle).
+
+        Returns ``(ok, result_or_error)``.
+        """
+        if not self._running:
+            try:
+                return True, fn()
+            except Exception as exc:  # noqa: BLE001 — API boundary
+                logger.exception("Task failed: %s", exc)
+                return False, str(exc)
+        fut: Future = Future()
+        self._task_q.put((fn, fut))
+        try:
+            return True, fut.result(timeout=timeout)
+        except TimeoutError:
+            return False, "timeout"
+        except Exception as exc:  # noqa: BLE001 — API boundary
+            return False, str(exc)
+
+    def _drain_tasks(self) -> None:
+        while True:
+            try:
+                fn, fut = self._task_q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fut.set_result(fn())
+            except Exception as exc:  # noqa: BLE001 — task boundary
+                logger.exception("Queued task failed.")
+                fut.set_exception(exc)
+
+    def _service_main(self) -> None:
         try:
             with Camera(self.cfg.camera) as cam, HandTracker(self.cfg.tracker) as tracker:
-                self._loop(cam, tracker)
+                self._running = True
+                try:
+                    self._loop(cam, tracker)
+                finally:
+                    self._running = False
         except CameraError as exc:
+            self._last_error = str(exc)
             logger.error("%s", exc)
-            return 1
-        except KeyboardInterrupt:
-            logger.info("Interrupted by user (Ctrl+C).")
+        except Exception as exc:  # noqa: BLE001 — service boundary
+            self._last_error = f"Unexpected error: {exc}"
+            logger.exception("Tracking service crashed.")
         finally:
+            self._running = False
+            self._flush_tasks_after_stop()
             try:
                 self.mouse.reset()  # never leave a mouse button pressed
             except Exception:  # pragma: no cover — shutdown safety net
                 logger.exception("Error while releasing the mouse button.")
-        return 0
+
+    def _flush_tasks_after_stop(self) -> None:
+        """Answer queued tasks once the loop has ended (they run inline)."""
+        while True:
+            try:
+                fn, fut = self._task_q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fut.set_result(fn())
+            except Exception as exc:  # noqa: BLE001
+                fut.set_exception(exc)
 
     def _loop(self, cam, tracker):
         fail_streak = 0
         last_time = time.monotonic()
-        while True:
+        while not self._stop_evt.is_set():
+            self._drain_tasks()
+
             frame = cam.read()
             if frame is None:
                 fail_streak += 1
                 if fail_streak >= self.cfg.camera.max_read_retries:
-                    logger.error("Camera feed lost after %d failed reads — stopping.", fail_streak)
+                    self._last_error = (
+                        f"Camera feed lost after {fail_streak} failed reads."
+                    )
+                    logger.error("%s", self._last_error)
                     return
                 continue
             fail_streak = 0
@@ -186,24 +313,98 @@ class HandControlApp:
                     self._process_frame(frame, hands, tracker, now)
             except FailsafeTriggered:
                 logger.info("Mouse failsafe triggered (cursor in a screen corner) — stopping.")
+                self._last_error = "Mouse failsafe triggered (cursor in a screen corner)."
                 return
 
-            cv2.imshow(self.cfg.window_name, frame)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), ord("Q")):
-                logger.info("Exit requested from keyboard.")
-                return
-            if self.settings.active:
-                if key == 27:  # ESC leaves settings before quitting the app
-                    self._exit_settings()
-                elif key != 255:
-                    self.settings.handle_key(key)
-            elif key == 27:
-                logger.info("Exit requested from keyboard.")
-                return
-            elif key in (ord("s"), ord("S")):
-                self._enter_settings()
+            self._publish_frame(frame)
 
+        # graceful stop — release any held button
+        self.mouse.reset()
+
+    # ------------------------------------------------------------------
+    # frame publishing (MJPEG + snapshot)
+    # ------------------------------------------------------------------
+    def _publish_frame(self, frame) -> None:
+        ok, buf = cv2.imencode(
+            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
+        )
+        if ok:
+            with self._jpeg_lock:
+                self._jpeg = buf.tobytes()
+
+    def _placeholder(self) -> bytes:
+        """A pretty 'camera offline' image shown when tracking is stopped."""
+        if self._placeholder_jpeg is None:
+            h, w = 720, 1280
+            img = np.zeros((h, w, 3), dtype=np.uint8)
+            for y in range(h):  # subtle vertical gradient  #0b0b14 → #12121f
+                t = y / h
+                img[y, :] = (int(11 + 7 * t), int(11 + 7 * t), int(20 + 13 * t))
+            text = "CAMERA OFFLINE"
+            scale, thick = 1.4, 3
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+            cv2.putText(img, text, ((w - tw) // 2, h // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        scale, (90, 90, 120), thick, cv2.LINE_AA)
+            sub = "press start to begin tracking"
+            (sw, _), _ = cv2.getTextSize(sub, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 1)
+            cv2.putText(img, sub, ((w - sw) // 2, h // 2 + 44), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (70, 70, 95), 1, cv2.LINE_AA)
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            self._placeholder_jpeg = buf.tobytes() if ok else b""
+        return self._placeholder_jpeg
+
+    @property
+    def latest_jpeg(self) -> bytes:
+        with self._jpeg_lock:
+            if self._jpeg is not None:
+                return self._jpeg
+        return self._placeholder()
+
+    # ------------------------------------------------------------------
+    # snapshot for the dashboard
+    # ------------------------------------------------------------------
+    def snapshot(self) -> dict:
+        with self._snapshot_lock:
+            labels = dict(self._last_labels)
+        vol = self.volume.get_percent()
+        gesture_meta = [
+            {
+                "name": g.name,
+                "command": g.command,
+                "pattern": g.pattern_str(),
+            }
+            for g in self.profile.custom_gestures
+        ]
+        return {
+            "running": self._running,
+            "error": self._last_error,
+            "fps": round(self._fps, 1) if self._running else 0.0,
+            "mirror": self.cfg.camera.mirror,
+            "hands": labels,
+            "gesture_colors": GESTURE_HEX,
+            "profile": {
+                "name": self.profile.name,
+                "loaded": self._profile_loaded,
+                "calibrated": self.profile.calibrated,
+                "custom_gestures": gesture_meta,
+            },
+            "volume": {"available": self.volume.available,
+                       "enabled": self.volume.enabled,
+                       "percent": vol},
+            "brightness": {"available": self.brightness.available,
+                           "enabled": self.brightness.live,
+                           "percent": self.brightness.percent},
+            "subsystems": {
+                "mouse": self.cfg.mouse.enabled,
+                "volume": self.volume.enabled,
+                "brightness": self.brightness.live,
+            },
+            "settings": self.settings.web_state(),
+        }
+
+    # ------------------------------------------------------------------
+    # settings-mode entry points (web dashboard)
+    # ------------------------------------------------------------------
     def _enter_settings(self):
         """Open the settings mode: control suspended, recorder armed."""
         self.settings.enter()
@@ -215,7 +416,9 @@ class HandControlApp:
         self.settings.exit()
         self._hands.clear()  # fresh hysteresis after the pause
 
-    # -- settings mode frame ------------------------------------------------
+    # ------------------------------------------------------------------
+    # settings mode frame
+    # ------------------------------------------------------------------
     def _settings_frame(self, frame, hands, tracker, timestamp):
         for hand in hands:
             tracker.draw(frame, hand)
@@ -225,14 +428,11 @@ class HandControlApp:
         if "rebuild" in actions:
             self._apply_profile()
             logger.info("Detection thresholds updated from the profile.")
-        if self.cfg.show_hud:
-            lines = [
-                (f"SETTINGS MODE — profile '{self.profile.name}'", (120, 220, 120)),
-                (f"FPS: {self._fps:5.1f}", (200, 200, 200)),
-            ]
-            hud.draw_status_panel(frame, lines)
+        self._last_labels = {"Right": None, "Left": None}
 
-    # -- per-frame processing ---------------------------------------------
+    # ------------------------------------------------------------------
+    # per-frame processing
+    # ------------------------------------------------------------------
     def _process_frame(self, frame, hands, tracker, timestamp):
         frame_h = frame.shape[0]
 
@@ -282,11 +482,23 @@ class HandControlApp:
         else:
             self._drive_mouse(mouse_entry[0], mouse_entry[1], frame_h, timestamp)
 
-        # 4. HUD
-        if self.cfg.show_hud:
-            self._draw_hud(frame, results)
+        # 4. dashboard overlay (light — the web UI shows the full panels)
+        self._draw_hud(frame, results)
 
-    # -- gesture commands ----------------------------------------------------
+        labels = {}
+        for handedness in ("Right", "Left"):
+            entry = results.get(handedness)
+            labels[handedness] = (
+                {"gesture": (entry[1].custom or entry[1].stable.value),
+                 "kind": entry[1].stable.value}
+                if entry else None
+            )
+        with self._snapshot_lock:
+            self._last_labels = labels
+
+    # ------------------------------------------------------------------
+    # gesture commands
+    # ------------------------------------------------------------------
     def _dispatch_command(self, handedness, result: GestureResult):
         """Run the command bound to a custom gesture (or the neutral palm)."""
         command = None
@@ -304,6 +516,8 @@ class HandControlApp:
 
     def _pick_mouse_hand(self, results):
         """The right hand wins the cursor; otherwise the left one; else None."""
+        if not (self.mouse.available and self.cfg.mouse.enabled):
+            return None
         for handedness in ("Right", "Left"):
             entry = results.get(handedness)
             if entry and entry[1].stable in MOUSE_GESTURES:
@@ -339,44 +553,19 @@ class HandControlApp:
             self.mouse.release_button()
             self._pinch_active = False
 
-    # -- HUD ----------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # on-video overlay (kept minimal — the dashboard shows the full HUD)
+    # ------------------------------------------------------------------
     def _draw_hud(self, frame, results):
-        if not self.brightness.available and self.brightness.percent < 100:
+        if (not self.brightness.available
+                and self.brightness.live
+                and self.brightness.percent < 100):
             hud.draw_dimming_overlay(frame, self.brightness.overlay_alpha())
-
-        lines = []
-        if self._profile_loaded or self.profile.calibrated:
-            lines.append((f"Profile: {self.profile.name}", (150, 150, 220)))
-        for handedness in ("Right", "Left"):
-            entry = results.get(handedness)
-            if entry:
-                label = entry[1].custom or entry[1].stable.value
-                lines.append((f"{handedness} hand: {label}", GESTURE_COLORS[entry[1].stable]))
-            else:
-                lines.append((f"{handedness} hand: -", (120, 120, 120)))
-        lines.append((f"FPS: {self._fps:5.1f}", (200, 200, 200)))
-        if self.profile.custom_gestures:
-            lines.append(
-                (f"Custom gestures: {len(self.profile.custom_gestures)}", (255, 120, 200))
-            )
-        hud.draw_status_panel(frame, lines)
-
-        h, w = frame.shape[:2]
-        vol = self.volume.get_percent()
-        hud.draw_bar(
-            frame, (12, h - 140), 220, "Volume", vol if vol is not None else 0,
-            (90, 170, 255), vol is None,
-        )
-        hud.draw_bar(
-            frame, (12, h - 90), 220, "Brightness", self.brightness.percent,
-            (90, 255, 140), False,
-        )
-        hud.draw_help_footer(frame, GESTURE_HINTS)
 
         for hand, result in results.values():
             wrist = hand.points[WRIST]
             label = result.custom or result.stable.value
             hud.draw_gesture_label(
-                frame, (wrist[0] * w, wrist[1] * h), label,
-                GESTURE_COLORS[result.stable],
+                frame, (wrist[0] * frame.shape[1], wrist[1] * frame.shape[0]),
+                label, GESTURE_COLORS[result.stable],
             )

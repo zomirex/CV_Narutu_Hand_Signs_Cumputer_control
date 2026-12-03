@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>🥷 Naruto Hand Signs — Computer Control</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🥷</text></svg>">
+</head>
+<body>
+  <!-- ambient background -->
+  <div class="bg-scene" aria-hidden="true">
+    <div class="blob blob-a"></div>
+    <div class="blob blob-b"></div>
+    <div class="grid-overlay"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- ======================= SIDEBAR ======================= -->
+    <aside class="sidebar glass">
+      <div class="brand">
+        <div class="brand-mark">🥷</div>
+        <div class="brand-text">
+          <h1 data-i18n="appTitle">علائم دست ناروتو</h1>
+          <span data-i18n="appSub">کنترل کامپیوتر با ژست دست</span>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-view="live">
+          <span class="nav-ico">📡</span><span data-i18n="navLive">پخش زنده</span>
+        </button>
+        <button class="nav-item" data-view="guide">
+          <span class="nav-ico">✋</span><span data-i18n="navGuide">راهنمای ژست‌ها</span>
+        </button>
+        <button class="nav-item" data-view="calibrate">
+          <span class="nav-ico">🎯</span><span data-i18n="navCalibrate">کالیبراسیون</span>
+        </button>
+        <button class="nav-item" data-view="custom">
+          <span class="nav-ico">⭐</span><span data-i18n="navCustom">ژست‌های سفارشی</span>
+        </button>
+        <button class="nav-item" data-view="profiles">
+          <span class="nav-ico">👤</span><span data-i18n="navProfiles">پروفایل‌ها</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="lang-switch" id="langSwitch" title="فارسی / English">
+          <span class="lang-opt active" data-lang="fa">فا</span>
+          <span class="lang-sep"></span>
+          <span class="lang-opt" data-lang="en">EN</span>
+        </div>
+        <div class="version">v2.0 · web</div>
+      </div>
+    </aside>
+
+    <!-- ======================= MAIN ======================= -->
+    <main class="main">
+      <!-- top bar -->
+      <header class="topbar glass-soft">
+        <div class="topbar-status">
+          <span class="status-pill" id="statusPill">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText" data-i18n="statusOffline">آفلاین</span>
+          </span>
+          <span class="fps-chip" id="fpsChip" title="FPS">
+            <span class="fps-val" id="fpsValue">0</span>
+            <span class="fps-unit">fps</span>
+          </span>
+          <span class="profile-chip" id="profileChip" title="">
+            <span id="profileName">default</span>
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost btn-icon" id="mirrorBtn" title="Mirror view"
+                  data-i18n-title="mirrorBtn">
+            <span>🪞</span>
+          </button>
+          <button class="btn btn-primary" id="trackBtn">
+            <span class="btn-ico" id="trackBtnIco">▶</span>
+            <span id="trackBtnText" data-i18n="btnStart">شروع ردیابی</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- ============ VIEW: LIVE ============ -->
+      <section class="view active" id="view-live">
+        <div class="live-grid">
+          <!-- video card -->
+          <div class="card video-card glass">
+            <div class="video-wrap">
+              <img id="videoFeed" src="/api/video" alt="camera feed">
+              <div class="video-error" id="videoError" hidden>
+                <div class="video-error-ico">📷</div>
+                <h3 data-i18n="camErrorTitle">دوربین در دسترس نیست</h3>
+                <p data-i18n="camErrorBody">اتصال وب‌کم را بررسی کنید یا دوباره تلاش کنید.</p>
+                <code class="video-error-detail" id="videoErrorDetail"></code>
+                <button class="btn btn-primary" id="retryBtn" data-i18n="btnRetry">تلاش مجدد</button>
+              </div>
+              <div class="video-badge" id="settingsBadge" hidden>
+                <span class="pulse-dot"></span>
+                <span data-i18n="settingsMode">حالت تنظیمات</span>
+              </div>
+            </div>
+            <div class="video-meta">
+              <div class="meta-chip"><span>🖼</span><span data-i18n="mirrorLabel">نمای آینه‌ای</span>
+                <b id="mirrorState">ON</b></div>
+              <div class="meta-chip"><span>🖱</span><span data-i18n="mouseLabel">موس</span>
+                <b id="mouseState">—</b></div>
+            </div>
+          </div>
+
+          <!-- side column -->
+          <div class="side-col">
+            <div class="card hand-card glass" id="handRight">
+              <div class="hand-head">
+                <span class="hand-emoji">🤚</span>
+                <span class="hand-title" data-i18n="rightHand">دست راست</span>
+                <span class="hand-live" id="handRightLive"></span>
+              </div>
+              <div class="hand-gesture" id="handRightGesture">
+                <span class="gesture-emoji" id="handRightEmoji">–</span>
+                <span class="gesture-name" id="handRightName" data-i18n="noHand">دستی نیست</span>
+              </div>
+            </div>
+
+            <div class="card hand-card glass" id="handLeft">
+              <div class="hand-head">
+                <span class="hand-emoji">👋</span>
+                <span class="hand-title" data-i18n="leftHand">دست چپ</span>
+                <span class="hand-live" id="handLeftLive"></span>
+              </div>
+              <div class="hand-gesture" id="handLeftGesture">
+                <span class="gesture-emoji" id="handLeftEmoji">–</span>
+                <span class="gesture-name" id="handLeftName" data-i18n="noHand">دستی نیست</span>
+              </div>
+            </div>
+
+            <!-- volume -->
+            <div class="card slider-card glass">
+              <div class="slider-head">
+                <span class="slider-ico">🔊</span>
+                <span data-i18n="volume">صدا</span>
+                <span class="slider-val" id="volumeValue">—</span>
+              </div>
+              <input type="range" min="0" max="100" value="50" id="volumeSlider"
+                     class="slider" disabled>
+              <div class="slider-foot">
+                <span class="slider-note" id="volumeNote" data-i18n="naWin">
+                  فقط روی ویندوز (pycaw)</span>
+              </div>
+            </div>
+
+            <!-- brightness -->
+            <div class="card slider-card glass">
+              <div class="slider-head">
+                <span class="slider-ico">☀️</span>
+                <span data-i18n="brightness">روشنایی</span>
+                <span class="slider-val" id="brightnessValue">100</span>
+              </div>
+              <input type="range" min="0" max="100" value="100" id="brightnessSlider"
+                     class="slider">
+              <div class="slider-foot">
+                <span class="slider-note" id="brightnessNote"></span>
+              </div>
+            </div>
+
+            <!-- subsystem toggles -->
+            <div class="card toggles-card glass">
+              <div class="toggle-row">
+                <span>🖱 <span data-i18n="mouseLabel">موس</span></span>
+                <label class="switch"><input type="checkbox" id="toggleMouse" checked>
+                  <span class="knob"></span></label>
+              </div>
+              <div class="toggle-row">
+                <span>🔊 <span data-i18n="volume">صدا</span></span>
+                <label class="switch"><input type="checkbox" id="toggleVolume" checked>
+                  <span class="knob"></span></label>
+              </div>
+              <div class="toggle-row">
+                <span>☀️ <span data-i18n="brightness">روشنایی</span></span>
+                <label class="switch"><input type="checkbox" id="toggleBrightness" checked>
+                  <span class="knob"></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW: GUIDE ============ -->
+      <section class="view" id="view-guide">
+        <h2 class="view-title" data-i18n="guideTitle">ژست‌ها و عملکردها</h2>
+        <div class="guide-grid" id="guideGrid"></div>
+      </section>
+
+      <!-- ============ VIEW: CALIBRATE ============ -->
+      <section class="view" id="view-calibrate">
+        <h2 class="view-title" data-i18n="calibTitle">کالیبراسیون برای دست شما</h2>
+        <div class="calib-layout">
+          <div class="card glass calib-intro">
+            <h3 data-i18n="calibWhyTitle">چرا کالیبراسیون؟</h3>
+            <p data-i18n="calibWhyBody">دست‌ها متفاوت‌اند. با رکورد چهار ژست پایه، آستانه‌ی
+              تشخیص هر انگشت برای دست خودتان تنظیم می‌شود و مشت/دست‌باز/پینچ دقیق‌تر
+              تشخیص داده می‌شود.</p>
+            <div class="calib-steps" id="calibSteps">
+              <div class="calib-step" data-step="open"><span class="step-emoji">🖐</span>
+                <span data-i18n="poseOpen">دست باز</span></div>
+              <div class="calib-step" data-step="fist"><span class="step-emoji">✊</span>
+                <span data-i18n="poseFist">مشت</span></div>
+              <div class="calib-step" data-step="pinch_closed"><span class="step-emoji">🤏</span>
+                <span data-i18n="posePinch">پینچ</span></div>
+              <div class="calib-step" data-step="pinch_open"><span class="step-emoji">✌️</span>
+                <span data-i18n="poseSpread">باز کردن شست و اشاره</span></div>
+            </div>
+            <button class="btn btn-primary btn-lg" id="startCalibBtn">
+              🎯 <span data-i18n="btnStartCalib">شروع کالیبراسیون</span>
+            </button>
+            <div class="calib-status" id="calibStatus"></div>
+          </div>
+
+          <div class="card glass calib-current">
+            <h3 data-i18n="thresholdsTitle">آستانه‌های فعلی</h3>
+            <div class="manual-form">
+              <label><span data-i18n="thOn">زاویه روشن‌شدن (deg)</span>
+                <input type="number" id="thOn" value="150" step="1" min="2" max="178"></label>
+              <label><span data-i18n="thOff">زاویه خاموش‌شدن (deg)</span>
+                <input type="number" id="thOff" value="120" step="1" min="1" max="177"></label>
+              <label><span data-i18n="thPinchOn">آستانه پینچ ON</span>
+                <input type="number" id="thPinchOn" value="0.32" step="0.01" min="0.01" max="0.9"></label>
+              <label><span data-i18n="thPinchOff">آستانه پینچ OFF</span>
+                <input type="number" id="thPinchOff" value="0.50" step="0.01" min="0.02" max="1"></label>
+              <button class="btn btn-secondary" id="applyThBtn" data-i18n="btnApply">
+                اعمال دستی</button>
+            </div>
+            <pre class="profile-describe" id="profileDescribe"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW: CUSTOM ============ -->
+      <section class="view" id="view-custom">
+        <h2 class="view-title" data-i18n="customTitle">ژست‌های سفارشی</h2>
+        <div class="custom-layout">
+          <div class="card glass">
+            <h3 data-i18n="recordCustomTitle">ثبت ژست جدید</h3>
+            <p class="muted" data-i18n="recordCustomBody">یک اسم انتخاب کنید، بعد ژست را
+              حدود ۳ ثانیه نگه دارید. می‌توانید بعداً یک کامند به آن وصل کنید.</p>
+            <div class="custom-form">
+              <input type="text" id="customName" placeholder="call_me"
+                     data-i18n-ph="customNamePh">
+              <button class="btn btn-primary" id="recordCustomBtn">
+                ⏺ <span data-i18n="btnRecord">رکورد ژست</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card glass">
+            <h3 data-i18n="bindTitle">اتصال کامند به ژست</h3>
+            <p class="muted" data-i18n="bindBody">هر ژست (سفارشی یا «دست باز») می‌تواند
+              یک کامند سیستم را اجرا کند.</p>
+            <div class="bind-form">
+              <select id="bindGesture" class="select"></select>
+              <select id="bindCommand" class="select"></select>
+              <button class="btn btn-secondary" id="bindBtn" data-i18n="btnBind">اتصال</button>
+            </div>
+          </div>
+
+          <div class="card glass custom-list-card">
+            <h3 data-i18n="myGestures">ژست‌های ثبت‌شده</h3>
+            <div class="custom-list" id="customList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW: PROFILES ============ -->
+      <section class="view" id="view-profiles">
+        <h2 class="view-title" data-i18n="profilesTitle">پروفایل‌ها</h2>
+        <div class="profiles-layout">
+          <div class="card glass">
+            <h3 data-i18n="saveProfileTitle">ذخیره پروفایل</h3>
+            <div class="custom-form">
+              <input type="text" id="saveProfileName" placeholder="default">
+              <button class="btn btn-primary" id="saveProfileBtn" data-i18n="btnSave">
+                ذخیره</button>
+            </div>
+            <h3 class="mt" data-i18n="loadProfileTitle">بارگذاری پروفایل</h3>
+            <div class="profile-list" id="profileList"></div>
+          </div>
+          <div class="card glass">
+            <h3 data-i18n="resetTitle">بازنشانی کارخانه</h3>
+            <p class="muted" data-i18n="resetBody">همه‌ی کالیبراسیون‌ها، ژست‌های سفارشی و
+              اتصال‌های کامند پاک می‌شوند.</p>
+            <button class="btn btn-danger" id="resetProfileBtn" data-i18n="btnReset">
+              🗑 بازنشانی کامل</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============ CALIBRATION WIZARD OVERLAY ============ -->
+  <div class="wizard-overlay" id="wizardOverlay" hidden>
+    <div class="wizard glass">
+      <div class="wizard-head">
+        <span class="wizard-step" id="wizardStep">1/4</span>
+        <h2 data-i18n="wizardTitle">کالیبراسیون در جریان است</h2>
+        <button class="btn btn-ghost btn-icon wizard-close" id="wizardClose">✕</button>
+      </div>
+      <div class="wizard-body">
+        <div class="wizard-emoji" id="wizardEmoji">🖐</div>
+        <div class="wizard-pose" id="wizardPose">OPEN PALM</div>
+        <div class="wizard-count" id="wizardCount"></div>
+        <div class="wizard-progress"><div class="wizard-progress-fill" id="wizardProgress"></div></div>
+        <div class="wizard-hint" id="wizardHint" data-i18n="wizardHint">
+          ژست را ثابت نگه دارید…</div>
+        <div class="wizard-nohand" id="wizardNoHand" hidden data-i18n="noHandVisible">
+          دستی دیده نمی‌شود — دست را جلوی دوربین بگیرید</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- toasts -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

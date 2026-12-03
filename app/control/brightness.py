@@ -21,6 +21,7 @@ except Exception:
 class BrightnessController:
     def __init__(self, enabled: bool = True):
         self.available = False
+        self.live = True               # runtime toggle (web dashboard)
         self._percent = 100
         if not enabled:
             logger.info("Brightness control disabled by config.")
@@ -46,6 +47,8 @@ class BrightnessController:
 
     def set_percent(self, value: int) -> int:
         value = int(min(max(round(value), 0), 100))
+        if not self.live:
+            return self._percent
         if self.available:
             try:
                 sbc.set_brightness(value)

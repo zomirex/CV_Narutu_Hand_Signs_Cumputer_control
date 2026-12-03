@@ -100,7 +100,15 @@ def _confirm(question: str) -> bool:
 # the settings session
 # ----------------------------------------------------------------------
 class SettingsSession:
-    """One instance lives inside :class:`~app.pipeline.HandControlApp`."""
+    """One instance lives inside :class:`~app.pipeline.HandControlApp`.
+
+    Two front-ends drive the same state machine:
+
+    * the *terminal/keyboard* front-end (``handle_key`` + ``input`` prompts),
+    * the *web dashboard* front-end — direct methods that take their
+      parameters as arguments and never touch the terminal, plus
+      :meth:`web_state` which exposes the wizard state as JSON.
+    """
 
     def __init__(self, profile: UserProfile, settings_cfg, registry: CommandRegistry,
                  default_on: float = 150.0, default_off: float = 120.0,
@@ -113,6 +121,7 @@ class SettingsSession:
         self.default_pinch_on = float(default_pinch_on)
         self.default_pinch_off = float(default_pinch_off)
         self.active = False
+        self.menu_visible = True    # False → the web dashboard renders the menu
         self._state = "menu"      # menu | prep | rec | result
         self._steps = []          # [(step-id, pose text)]
         self._step_i = 0
@@ -121,6 +130,7 @@ class SettingsSession:
         self._result_until = 0.0
         self._result_lines = []
         self._custom_name = None
+        self._no_hand = False      # True while recording without a visible hand
         self._dirty = False      # profile thresholds changed → caller rebuilds
 
     # -- lifecycle ---------------------------------------------------------
@@ -131,7 +141,7 @@ class SettingsSession:
         print("Menu keys appear in the video window; text input happens here (terminal).")
         print("Exit settings with S or ESC.")
         if start_calibration:
-            self._start_calibration()
+            self.start_calibration()
 
     def exit(self) -> None:
         self.active = False
@@ -166,8 +176,13 @@ class SettingsSession:
         ``"rebuild"`` when the profile thresholds changed.
         """
         actions = []
+        self._no_hand = False
         if self._state == "menu":
-            hud.draw_settings_panel(frame, list(MENU_LINES), title="SETTINGS (S/ESC: exit)")
+            if self.menu_visible:
+                hud.draw_settings_panel(frame, list(MENU_LINES),
+                                        title="SETTINGS (S/ESC: exit)")
+            else:
+                hud.draw_mode_badge(frame, "SETTINGS MODE")
         elif self._state == "prep":
             remaining = self._prep_until - now
             if remaining <= 0.0:
@@ -176,6 +191,7 @@ class SettingsSession:
                 hud.draw_countdown(frame, math.ceil(remaining), self._pose_text())
         elif self._state == "rec":
             if pts is None:
+                self._no_hand = True
                 hud.draw_center_banner(frame, "NO HAND VISIBLE",
                                        "show your hand to the camera")
             else:
@@ -187,8 +203,10 @@ class SettingsSession:
         elif self._state == "result":
             if now >= self._result_until:
                 self._state = "menu"
-            else:
+            elif self.menu_visible:
                 hud.draw_settings_panel(frame, self._result_lines, title="RESULT")
+            else:
+                hud.draw_mode_badge(frame, "RESULT")
 
         if self._dirty:
             self._dirty = False
@@ -286,13 +304,16 @@ class SettingsSession:
         self._result_lines = lines
 
     # -- custom gesture recording ---------------------------------------------
-    def _start_calibration(self) -> None:
+    def start_calibration(self) -> None:
+        """Begin the four-pose general calibration (web + keyboard front-end)."""
         print("\n--- General gesture calibration -------------------------------")
         print(f"Hold each pose ~{self.cfg.hold_seconds:.0f}s — follow the video window.")
         self._steps = list(_CALIBRATION_STEPS)
         self._step_i = 0
         self._state = "prep"
         self._prep_until = time.monotonic() + self.cfg.countdown_seconds
+
+    _start_calibration = start_calibration
 
     def _record_custom(self) -> None:
         name = _prompt("\nName of the new gesture (letters/numbers, e.g. 'call_me'): ")
@@ -425,3 +446,98 @@ class SettingsSession:
 
     def _show_values(self) -> None:
         print("\n" + self.profile.describe())
+
+    # ------------------------------------------------------------------
+    # web dashboard front-end — no terminal I/O beyond log prints
+    # ------------------------------------------------------------------
+    def bindable_gestures(self) -> list:
+        """Custom gesture names + the bindable built-ins, for the dashboard."""
+        return [g.name for g in self.profile.custom_gestures] + list(BINDABLE_BUILTINS)
+
+    def start_custom_recording(self, name: str) -> str | None:
+        """Begin recording a custom gesture named ``name``.
+
+        Returns an error message on invalid input, else ``None``.
+        """
+        name = (name or "").strip()
+        if not name:
+            return "A gesture name is required."
+        if name.lower() in ("none", "custom"):
+            return f"'{name}' is reserved — pick another name."
+        existing = {g.name.lower() for g in self.profile.custom_gestures}
+        if name.lower() in existing:
+            return f"A gesture named '{name}' already exists."
+        self._custom_name = name
+        self._steps = [("custom", f"CUSTOM '{name.upper()}' POSE")]
+        self._step_i = 0
+        self._state = "prep"
+        self._prep_until = time.monotonic() + self.cfg.countdown_seconds
+        return None
+
+    def bind_command_direct(self, gesture_name: str, command: str) -> str | None:
+        """Bind ``command`` to ``gesture_name`` (custom or Open Palm)."""
+        customs = list(self.profile.custom_gestures)
+        if gesture_name in {g.name for g in customs}:
+            if command not in self.registry:
+                return f"Unknown command '{command}'."
+            self.profile.bind_custom_command(gesture_name, command)
+            return None
+        if gesture_name in BINDABLE_BUILTINS:
+            if command not in self.registry:
+                return f"Unknown command '{command}'."
+            self.profile.bind_builtin_command(gesture_name, command)
+            return None
+        return f"Unknown gesture '{gesture_name}'."
+
+    def apply_manual(self, on: float, off: float, pinch_on: float,
+                     pinch_off: float) -> str | None:
+        """Manual threshold entry from the dashboard (raises nothing)."""
+        try:
+            self.profile.set_manual(on, off, pinch_on, pinch_off)
+        except ValueError as exc:
+            return str(exc)
+        self._dirty = True
+        print(f"Applied to every finger: on/off {on:.0f}/{off:.0f} deg, "
+              f"pinch {pinch_on:.2f}/{pinch_off:.2f}.")
+        return None
+
+    def save_as(self, name: str | None = None) -> str:
+        """Save the profile under ``name`` (or its current name)."""
+        name = (name or "").strip() or self.profile.name
+        self.profile.name = name
+        return self.profile.save(self.cfg.profiles_dir)
+
+    def load_named(self, name: str) -> str | None:
+        """Load profile ``name``; returns an error message or None."""
+        loaded = UserProfile.load(name, self.cfg.profiles_dir)
+        if loaded is None:
+            return f"Could not load '{name}'."
+        self.profile.replace_from(loaded)
+        self._dirty = True
+        print(f"Loaded profile '{name}'. Thresholds apply immediately.")
+        return None
+
+    def reset_now(self) -> None:
+        """Reset the profile to factory defaults (the UI confirms first)."""
+        self.profile.reset()
+        self._dirty = True
+        print("Profile reset to factory defaults.")
+
+    def web_state(self, now: float | None = None) -> dict:
+        """JSON-friendly wizard state for the dashboard."""
+        now = time.monotonic() if now is None else now
+        state = {"active": self.active, "state": self._state,
+                 "no_hand": bool(self._no_hand)}
+        if self._steps and 0 <= self._step_i < len(self._steps):
+            state["step_id"] = self._steps[self._step_i][0]
+            state["step_index"] = self._step_i + 1
+            state["step_count"] = len(self._steps)
+            state["pose"] = self._pose_text()
+        if self._state == "prep":
+            state["countdown"] = max(0, int(math.ceil(self._prep_until - now)))
+        elif self._state == "rec" and self._recorder is not None:
+            state["progress"] = round(self._recorder.progress(now), 3)
+        elif self._state == "result":
+            state["result_lines"] = list(self._result_lines)
+            state["result_seconds_left"] = max(0.0, self._result_until - now)
+        return state
